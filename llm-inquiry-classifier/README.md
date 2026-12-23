@@ -58,7 +58,7 @@ LLM_API_KEY=xxxx python inquiry_classifier.py
 - **ベンダー非依存**：LLM呼び出しは `complete(system, user) -> str` の小さなインターフェースに抽象化し、モックと実APIを差し替え可能にしています。URL・モデルは環境変数で変更できます
 - **モックで開発・テスト可能**：APIキーや課金なしで動作確認とテストができます。モックはキーワード判定の簡易ルールで、実APIと同じJSON形式を返します
 - **LLMの応答を信用しすぎない**：コードフェンスや前置きが混ざった応答からJSONを抽出し、カテゴリ・緊急度は許可リストで検証します。読めない場合はフォールバックして「要手動確認」と明示します
-- **標準ライブラリ中心**：HTTPは `urllib` のみ。外部依存はExcel出力の `openpyxl` だけです
+- **標準ライブラリ中心**：Python 3.10+、HTTPは `urllib` のみ。外部依存はExcel出力の `openpyxl` だけです
 
 ## テスト
 
@@ -66,7 +66,7 @@ LLM_API_KEY=xxxx python inquiry_classifier.py
 python -m unittest discover -s tests -v
 ```
 
-ネットワークを使わずに、JSONパース、リトライ（429で再試行／400で即時フォールバック）、モック分類をテストしています（10件）。
+ネットワークを使わずに、JSONパース、リトライ（429で再試行／400で即時フォールバック）、モック分類、CSV読み込み（Shift_JIS・必須列チェック）をテストしています。
 
 ## カスタマイズ例
 

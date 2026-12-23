@@ -11,27 +11,37 @@
 from __future__ import annotations
 
 import csv
+import io
 import json
 import os
+import random
 import re
+import sys
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Any, Callable, Protocol
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Font, PatternFill
+from openpyxl.utils import get_column_letter
 
 CATEGORIES = ["請求・支払い", "障害・不具合", "使い方の質問", "見積・契約", "要望", "その他"]
 URGENCIES = ["高", "中", "低"]
+REQUIRED_COLUMNS = ("id", "received_at", "sender", "subject", "body")
 
 
-def sanitize_cell(value):
+def sanitize_cell(value: Any) -> Any:
     """Excel/CSVで数式として解釈されうる文字列を無害化する（数式インジェクション対策）。"""
     if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
         return "'" + value
     return value
 
 
-def sanitize_row(values: list) -> list:
+def sanitize_row(values: list[Any]) -> list[Any]:
+    """行の全セルに数式インジェクション対策を適用する。"""
     return [sanitize_cell(v) for v in values]
 
 SYSTEM_PROMPT = (
@@ -64,6 +74,31 @@ class Classification:
     error: str = field(default="")
 
 
+class LLMClientProtocol(Protocol):
+    """classify() が必要とする最小インターフェース（実API/モック共通）。"""
+
+    def complete(self, system: str, user: str) -> str:
+        """system/userプロンプトを渡し、応答テキストを返す。"""
+        ...
+
+
+def parse_retry_after(headers: Any) -> float | None:
+    """Retry-Afterヘッダー（秒数形式）を秒数として返す。読めなければNone。"""
+    if headers is None:
+        return None
+    try:
+        value = headers.get("Retry-After")
+    except AttributeError:
+        return None
+    if value is None:
+        return None
+    try:
+        seconds = float(value)
+    except (TypeError, ValueError):
+        return None
+    return min(max(seconds, 0.0), 60.0)
+
+
 # ---------------------------------------------------------------------------
 # LLMクライアント（ベンダー非依存の抽象化）
 # ---------------------------------------------------------------------------
@@ -74,7 +109,9 @@ class LLMClient:
     環境変数で差し替えられるため、特定ベンダーに固定されません。
     """
 
-    def __init__(self, api_key: str, base_url: str, model: str, timeout: float = 30.0):
+    def __init__(
+        self, api_key: str, base_url: str, model: str, timeout: float = 30.0
+    ) -> None:
         self.api_key = api_key
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -190,14 +227,29 @@ def parse_classification(text: str) -> dict:
     return data
 
 
-def classify(inquiry: Inquiry, client, max_retries: int = 3, sleep=time.sleep) -> Classification:
+def classify(
+    inquiry: Inquiry,
+    client: LLMClientProtocol,
+    max_retries: int = 3,
+    backoff_seconds: float = 1.0,
+    sleep: Callable[[float], None] = time.sleep,
+    jitter: Callable[[float], float] | None = None,
+) -> Classification:
     """1件を分類する。429/5xx/ネットワークエラーは指数バックオフで再試行し、
-    最終的に失敗した場合はフォールバック（要手動確認）として記録する。"""
+    最終的に失敗した場合はフォールバック（要手動確認）として記録する。
+
+    max_retries は「初回失敗後に再試行する回数」で、
+    api-integration-sample 側の ApiClient と意味を統一しています。
+    429でRetry-Afterヘッダーがあれば、その秒数を尊重します。
+    """
+    if jitter is None:
+        jitter = lambda cap: random.uniform(0, cap)  # noqa: E731
     user_prompt = f"件名: {inquiry.subject}\n差出人: {inquiry.sender}\n本文: {inquiry.body}"
     is_mock = isinstance(client, MockLLMClient)
     last_error: Exception | None = None
 
-    for attempt in range(max_retries):
+    for attempt in range(max_retries + 1):
+        retry_after: float | None = None
         try:
             raw = client.complete(SYSTEM_PROMPT, user_prompt)
             data = parse_classification(raw)
@@ -213,6 +265,8 @@ def classify(inquiry: Inquiry, client, max_retries: int = 3, sleep=time.sleep) -
             last_error = exc
             if exc.code not in (429,) and exc.code < 500:
                 break  # 4xxはリトライしても直らない
+            if exc.code == 429:
+                retry_after = parse_retry_after(exc.headers)
         except (
             urllib.error.URLError,
             TimeoutError,
@@ -223,8 +277,12 @@ def classify(inquiry: Inquiry, client, max_retries: int = 3, sleep=time.sleep) -
             AttributeError,
         ) as exc:
             last_error = exc
-        if attempt < max_retries - 1:
-            sleep(2**attempt)  # 1秒 → 2秒
+        if attempt < max_retries:
+            if retry_after is not None:
+                sleep(retry_after)
+            else:
+                backoff = backoff_seconds * (2**attempt)
+                sleep(backoff + jitter(backoff))
 
     return Classification(
         inquiry=inquiry,
@@ -241,11 +299,38 @@ def classify(inquiry: Inquiry, client, max_retries: int = 3, sleep=time.sleep) -
 # 入出力
 # ---------------------------------------------------------------------------
 def load_inquiries(path: Path) -> list[Inquiry]:
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        return [Inquiry(**row) for row in csv.DictReader(f)]
+    """問い合わせCSVを読み込む。UTF-8を優先し、失敗したらcp932で再試行する。
+
+    必須列が不足している場合は、不足列を明示したValueErrorを送出します。
+    余分な列は無視します。
+    """
+    raw_bytes = path.read_bytes()
+    text: str | None = None
+    for encoding in ("utf-8-sig", "cp932"):
+        try:
+            text = raw_bytes.decode(encoding)
+            break
+        except UnicodeDecodeError:
+            continue
+    if text is None:
+        raise ValueError(
+            f"CSVの文字コードを判別できませんでした（UTF-8 / Shift_JIS）: {path}"
+        )
+
+    reader = csv.DictReader(io.StringIO(text))
+    fieldnames = [name.strip() for name in (reader.fieldnames or []) if name]
+    missing = [c for c in REQUIRED_COLUMNS if c not in fieldnames]
+    if missing:
+        raise ValueError(f"CSVに必須列が不足しています: {', '.join(missing)}")
+
+    return [
+        Inquiry(**{column: (row.get(column) or "") for column in REQUIRED_COLUMNS})
+        for row in reader
+    ]
 
 
 def write_csv(results: list[Classification], path: Path) -> None:
+    """分類結果をCSVへ書き出す（数式インジェクション対策済み）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
@@ -260,10 +345,7 @@ def write_csv(results: list[Classification], path: Path) -> None:
 
 
 def write_excel(results: list[Classification], path: Path) -> None:
-    from openpyxl import Workbook
-    from openpyxl.styles import Font, PatternFill
-    from openpyxl.utils import get_column_letter
-
+    """分類結果をExcelへ書き出す（緊急度で色分け、数式対策済み）。"""
     path.parent.mkdir(parents=True, exist_ok=True)
     wb = Workbook()
     ws = wb.active
@@ -281,8 +363,6 @@ def write_excel(results: list[Classification], path: Path) -> None:
                   r.category, r.urgency, r.summary, r.reply_draft, r.source, r.error]
         for col, value in enumerate(values, start=1):
             cell = ws.cell(row=row, column=col, value=sanitize_cell(value))
-            from openpyxl.styles import Alignment
-
             cell.alignment = Alignment(wrap_text=True, vertical="top")
         ws.cell(row=row, column=6).fill = PatternFill("solid", fgColor=urgency_fill[r.urgency])
     ws.freeze_panes = "A2"
@@ -290,9 +370,14 @@ def write_excel(results: list[Classification], path: Path) -> None:
     wb.save(path)
 
 
-def main() -> None:
+def main() -> int:
+    """サンプルCSVを分類し、CSV/Excelへ出力する。"""
     base = Path(__file__).parent
-    inquiries = load_inquiries(base / "sample_data" / "inquiries.csv")
+    try:
+        inquiries = load_inquiries(base / "sample_data" / "inquiries.csv")
+    except (OSError, ValueError) as exc:
+        print(f"エラー: {exc}", file=sys.stderr)
+        return 1
 
     client = LLMClient.from_env()
     mode = "実API" if client else "モック"
@@ -310,7 +395,8 @@ def main() -> None:
     for r in results:
         print(f"[{r.urgency}] {r.category:<10} {r.inquiry.subject}（{r.inquiry.sender}）")
     print(f"出力先: {csv_path.relative_to(base)} / {xlsx_path.relative_to(base)}")
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    raise SystemExit(main())

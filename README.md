@@ -24,6 +24,7 @@
 
 ## Tech
 
-- Python / Java / JavaScript
-- Excel・CSV集計の自動化、API連携
+- Python 3.10+（本リポジトリのサンプルはPython）
+- Excel・CSV集計の自動化、API連携、LLM連携
 - AIツールを活用した開発（生成コードの検証・修正・テストを含む）
+- 実務経験: Java / JavaScript

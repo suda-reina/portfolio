@@ -57,5 +57,5 @@ python -m unittest discover -s tests -v
 
 ## 技術
 
-- Python 3（標準ライブラリのみ）
+- Python 3.10+（標準ライブラリのみ）
 - unittest（テスト）

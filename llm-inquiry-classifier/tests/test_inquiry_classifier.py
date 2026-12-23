@@ -181,3 +181,62 @@ class TestSampleData(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCsvLoading(unittest.TestCase):
+    HEADER = "id,received_at,sender,subject,body\n"
+
+    def _load_bytes(self, data: bytes):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "inquiries.csv"
+            path.write_bytes(data)
+            return load_inquiries(path)
+
+    def test_cp932_csv_is_read(self):
+        text = self.HEADER + "1,2026-12-20,山田,請求について,明細をください\n"
+        inquiries = self._load_bytes(text.encode("cp932"))
+        self.assertEqual(inquiries[0].subject, "請求について")
+
+    def test_header_only_csv_is_empty(self):
+        self.assertEqual(self._load_bytes(self.HEADER.encode()), [])
+
+    def test_empty_csv_reports_missing_columns(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._load_bytes(b"")
+        self.assertIn("必須列が不足", str(ctx.exception))
+
+    def test_missing_column_is_named(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._load_bytes(b"id,subject\n1,hello\n")
+        self.assertIn("body", str(ctx.exception))
+
+    def test_extra_columns_are_ignored(self):
+        text = self.HEADER.rstrip("\n") + ",memo\n1,2026-12-20,山田,件名,本文,備考\n"
+        inquiries = self._load_bytes(text.encode("utf-8"))
+        self.assertEqual(len(inquiries), 1)
+        self.assertEqual(inquiries[0].body, "本文")
+
+
+class TestBackoff(unittest.TestCase):
+    def test_backoff_intervals_double_and_retry_count(self):
+        sleeps = []
+        client = FakeClient(["JSONではない応答"] * 4)
+        result = classify(
+            SAMPLE, client, sleep=sleeps.append, jitter=lambda cap: 0
+        )
+        self.assertEqual(result.source, "fallback")
+        # max_retries=3 は「初回+3回再試行」
+        self.assertEqual(client.calls, 4)
+        self.assertEqual(sleeps, [1.0, 2.0, 4.0])
+
+    def test_retry_after_header_is_respected(self):
+        sleeps = []
+        error = urllib.error.HTTPError(
+            "url", 429, "Too Many", {"Retry-After": "2.5"}, None
+        )
+        client = FakeClient([error, ok_json()])
+        result = classify(
+            SAMPLE, client, sleep=sleeps.append, jitter=lambda cap: 0
+        )
+        self.assertEqual(result.source, "api")
+        self.assertEqual(sleeps, [2.5])

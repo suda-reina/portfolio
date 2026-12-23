@@ -118,3 +118,42 @@ class BuildReportTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CsvLoadingTest(unittest.TestCase):
+    def _parse_bytes(self, data: bytes):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "invoices.csv"
+            path.write_bytes(data)
+            return parse_rows(path)
+
+    def test_cp932_csv_is_read(self):
+        text = HEADER + "INV-1,2026-12-01,青空商事,開発,1000,0.10,入金済\n"
+        rows, errors = self._parse_bytes(text.encode("cp932"))
+        self.assertEqual(errors, [])
+        self.assertEqual(rows[0]["client"], "青空商事")
+
+    def test_header_only_csv_is_empty(self):
+        rows, errors = parse_csv_text(HEADER)
+        self.assertEqual(rows, [])
+        self.assertEqual(errors, [])
+
+    def test_empty_csv_reports_missing_columns(self):
+        with self.assertRaises(ValueError) as ctx:
+            parse_csv_text("")
+        self.assertIn("必須列が不足", str(ctx.exception))
+        self.assertIn("invoice_no", str(ctx.exception))
+
+    def test_missing_column_is_named(self):
+        with self.assertRaises(ValueError) as ctx:
+            parse_csv_text("invoice_no,issue_date\nINV-1,2026-12-01\n")
+        self.assertIn("client", str(ctx.exception))
+        self.assertIn("status", str(ctx.exception))
+
+    def test_extra_columns_are_ignored(self):
+        rows, errors = parse_csv_text(
+            HEADER.rstrip("\n") + ",memo\n"
+            + "INV-1,2026-12-01,青空商事,開発,1000,0.10,入金済,備考\n"
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(len(rows), 1)

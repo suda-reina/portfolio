@@ -77,7 +77,7 @@ CSVの解析、エラー検出、Excelレポート生成をテストしていま
 
 ## 技術
 
-- Python 3
+- Python 3.10+
 - openpyxl（Excel生成、書式設定、グラフ）
 - unittest（テスト）
 

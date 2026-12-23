@@ -14,17 +14,21 @@ from __future__ import annotations
 
 import csv
 import json
+import random
 import sys
 import time
 import urllib.error
 import urllib.request
 from collections import defaultdict
+from datetime import datetime
 from pathlib import Path
-from typing import Callable
+from typing import Any, Callable
 
-# transport は (url) -> (status_code, body_bytes) を返す関数。
+# transport は (url) -> (status_code, body_bytes) または
+# (status_code, body_bytes, headers) を返す関数。
+# headers があれば 429 の Retry-After を尊重します。
 # テストやモックでは差し替えて、ネットワークなしで動作確認できます。
-Transport = Callable[[str], tuple[int, bytes]]
+Transport = Callable[[str], tuple[int, bytes] | tuple[int, bytes, dict[str, str]]]
 
 RETRYABLE_STATUS = {429, 500, 502, 503, 504}
 
@@ -37,18 +41,40 @@ class ApiError(Exception):
         self.status = status
 
 
-def urllib_transport(url: str) -> tuple[int, bytes]:
+def urllib_transport(url: str) -> tuple[int, bytes, dict[str, str]]:
+    """標準ライブラリでGETする実transport。レスポンスヘッダーも返す。"""
     request = urllib.request.Request(url, headers={"Accept": "application/json"})
     try:
         with urllib.request.urlopen(request, timeout=10) as response:
-            return response.status, response.read()
+            return response.status, response.read(), dict(response.headers.items())
     except urllib.error.HTTPError as e:
-        return e.code, e.read()
+        headers = dict(e.headers.items()) if e.headers else {}
+        return e.code, e.read(), headers
     except urllib.error.URLError as e:
         raise ConnectionError(str(e)) from e
 
 
+def parse_retry_after(headers: dict[str, str] | None) -> float | None:
+    """Retry-Afterヘッダー（秒数形式）を秒数として返す。読めなければNone。"""
+    if not headers:
+        return None
+    for key, value in headers.items():
+        if key.lower() == "retry-after":
+            try:
+                seconds = float(value)
+            except (TypeError, ValueError):
+                return None
+            return min(max(seconds, 0.0), 60.0)
+    return None
+
+
 class ApiClient:
+    """リトライ付きAPIクライアント。
+
+    max_retries は「初回失敗後に再試行する回数」で、
+    llm-inquiry-classifier 側の classify() と意味を統一しています。
+    """
+
     def __init__(
         self,
         base_url: str,
@@ -56,66 +82,156 @@ class ApiClient:
         max_retries: int = 3,
         backoff_seconds: float = 0.5,
         sleep: Callable[[float], None] = time.sleep,
+        jitter: Callable[[float], float] | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.transport = transport
         self.max_retries = max_retries
         self.backoff_seconds = backoff_seconds
         self.sleep = sleep
+        # ジッター: バックオフ上限までの乱数を上乗せし、再試行の集中を避ける
+        self.jitter = jitter if jitter is not None else (lambda cap: random.uniform(0, cap))
+
+    def _resolve_url(self, path: str) -> str:
+        """相対パスはbase_urlと結合し、絶対URLはそのまま使う。"""
+        if path.startswith(("http://", "https://")):
+            return path
+        return f"{self.base_url}/{path.lstrip('/')}"
+
+    def _wait_seconds(self, attempt: int, headers: dict[str, str] | None) -> float:
+        """次回再試行までの待ち時間。Retry-Afterがあればそれを尊重する。"""
+        retry_after = parse_retry_after(headers)
+        if retry_after is not None:
+            return retry_after
+        backoff = self.backoff_seconds * (2**attempt)
+        return backoff + self.jitter(backoff)
 
     def get_json(self, path: str) -> dict:
-        url = f"{self.base_url}/{path.lstrip('/')}"
+        """GETしてJSON(dict)を返す。429/5xx/ネットワークエラーは再試行する。"""
+        url = self._resolve_url(path)
         last_error: Exception | None = None
 
         for attempt in range(self.max_retries + 1):
+            headers: dict[str, str] | None = None
             try:
-                status, body = self.transport(url)
+                result = self.transport(url)
+                status, body = result[0], result[1]
+                if len(result) > 2:
+                    headers = result[2]
             except ConnectionError as e:
                 last_error = e
                 status, body = None, b""
 
-            if status == 200:
+            if status is not None and 200 <= status < 300:
+                if not body:
+                    return {}
                 try:
-                    return json.loads(body.decode("utf-8"))
+                    data = json.loads(body.decode("utf-8"))
                 except (UnicodeDecodeError, json.JSONDecodeError) as e:
                     raise ApiError(status, f"レスポンスがJSONではありません: {url}") from e
+                if not isinstance(data, dict):
+                    raise ApiError(
+                        status, f"レスポンスがJSONオブジェクトではありません: {url}"
+                    )
+                return data
 
             if status is not None and status not in RETRYABLE_STATUS:
                 raise ApiError(status, f"APIエラー status={status}: {url}")
 
             last_error = ApiError(status, f"一時的なエラー status={status}: {url}")
             if attempt < self.max_retries:
-                self.sleep(self.backoff_seconds * (2**attempt))
+                self.sleep(self._wait_seconds(attempt, headers))
 
         raise ApiError(
             getattr(last_error, "status", None),
             f"{self.max_retries}回リトライしても取得できませんでした: {url}",
         ) from last_error
 
-    def fetch_all_orders(self) -> list[dict]:
-        """ページネーションを辿って注文を全件取得する。"""
+    def fetch_all_orders(self, max_pages: int = 100) -> list[dict]:
+        """ページネーションを辿って注文を全件取得する。
+
+        nextカーソルの循環と、最大ページ数超過を検出してApiErrorにします。
+        """
         orders: list[dict] = []
         path: str | None = "orders"
-        while path:
+        visited: set[str] = set()
+        for _ in range(max_pages):
+            if not path:
+                return orders
+            url = self._resolve_url(path)
+            if url in visited:
+                raise ApiError(None, f"ページネーションが循環しています: {url}")
+            visited.add(url)
             page = self.get_json(path)
-            orders.extend(page.get("items", []))
-            path = page.get("next")
+            items = page.get("items", [])
+            if not isinstance(items, list):
+                raise ApiError(None, f"itemsがリストではありません: {url}")
+            orders.extend(items)
+            next_path = page.get("next")
+            if next_path is not None and not isinstance(next_path, str):
+                raise ApiError(None, f"nextが文字列ではありません: {url}")
+            path = next_path
+        if path:
+            raise ApiError(None, f"最大ページ数({max_pages})を超えました")
         return orders
 
 
-def summarize_by_month(orders: list[dict]) -> list[dict]:
-    monthly: dict[str, dict] = defaultdict(lambda: {"count": 0, "total": 0})
+def _parse_amount(value: Any) -> int | None:
+    """金額をintとして読む。読めない値・小数・真偽値はNone。"""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float) and value.is_integer():
+        return int(value)
+    if isinstance(value, str):
+        try:
+            return int(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def summarize_by_month_with_skipped(
+    orders: list[dict],
+) -> tuple[list[dict], int]:
+    """注文を月別に集計し、(集計結果, スキップ件数) を返す。
+
+    ordered_at が日付として読めない・amount が数値でないレコードは
+    集計から外し、件数を数えます。
+    """
+    monthly: dict[str, dict[str, int]] = defaultdict(lambda: {"count": 0, "total": 0})
+    skipped = 0
     for order in orders:
-        month = str(order["ordered_at"])[:7]  # YYYY-MM
+        if not isinstance(order, dict):
+            skipped += 1
+            continue
+        amount = _parse_amount(order.get("amount"))
+        try:
+            ordered_at = datetime.fromisoformat(str(order.get("ordered_at", "")))
+        except ValueError:
+            ordered_at = None
+        if amount is None or ordered_at is None:
+            skipped += 1
+            continue
+        month = ordered_at.strftime("%Y-%m")
         monthly[month]["count"] += 1
-        monthly[month]["total"] += int(order["amount"])
-    return [
+        monthly[month]["total"] += amount
+    rows = [
         {"month": month, "count": v["count"], "total": v["total"]}
         for month, v in sorted(monthly.items())
     ]
+    return rows, skipped
+
+
+def summarize_by_month(orders: list[dict]) -> list[dict]:
+    """注文を月別に集計する（不正レコードはスキップ）。"""
+    rows, _skipped = summarize_by_month_with_skipped(orders)
+    return rows
 
 
 def write_csv(rows: list[dict], output_path: Path) -> None:
+    """月別集計をCSVへ書き出す。"""
     output_path.parent.mkdir(parents=True, exist_ok=True)
     with output_path.open("w", encoding="utf-8", newline="") as f:
         writer = csv.DictWriter(f, fieldnames=["month", "count", "total"])
@@ -150,7 +266,7 @@ def mock_transport(url: str) -> tuple[int, bytes]:
 
 def main() -> int:
     base_url = sys.argv[1] if len(sys.argv) > 1 else "https://api.example.com"
-    use_mock = base_url == "https://api.example.com"
+    use_mock = base_url.rstrip("/") == "https://api.example.com"
     client = ApiClient(base_url, transport=mock_transport if use_mock else urllib_transport)
     try:
         orders = client.fetch_all_orders()
@@ -158,7 +274,9 @@ def main() -> int:
         print(f"取得に失敗しました: {e}", file=sys.stderr)
         return 1
 
-    rows = summarize_by_month(orders)
+    rows, skipped = summarize_by_month_with_skipped(orders)
+    if skipped:
+        print(f"注意: 日付・金額が不正な{skipped}件を集計から除外しました")
     output_path = Path(__file__).resolve().parent / "output" / "monthly_orders.csv"
     write_csv(rows, output_path)
     print(f"取得: {len(orders)}件 / 集計: {len(rows)}か月分")
