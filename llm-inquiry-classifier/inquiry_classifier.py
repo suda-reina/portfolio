@@ -1,0 +1,282 @@
+"""問い合わせメールをLLM APIで分類・要約し、CSV/Excelに記録するツール。
+
+デフォルトはモックモード（APIキー不要）でそのまま動きます。
+環境変数 LLM_API_KEY が設定されている場合のみ、実APIを呼び出します。
+
+使い方:
+    python inquiry_classifier.py                      # モックモード
+    LLM_API_KEY=xxxx python inquiry_classifier.py     # 実APIモード
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+import os
+import re
+import time
+import urllib.error
+import urllib.request
+from dataclasses import dataclass, field
+from pathlib import Path
+
+CATEGORIES = ["請求・支払い", "障害・不具合", "使い方の質問", "見積・契約", "要望", "その他"]
+URGENCIES = ["高", "中", "低"]
+
+SYSTEM_PROMPT = (
+    "あなたは問い合わせ対応の担当者です。次の問い合わせメールを読み、"
+    "JSONだけを返してください（説明文は不要です）。\n"
+    f'{{"category": "{"/".join(CATEGORIES)} のいずれか", '
+    f'"urgency": "{"/".join(URGENCIES)} のいずれか", '
+    '"summary": "50字以内の要約", '
+    '"reply_draft": "丁寧な返信案の下書き（200字程度）"}'
+)
+
+
+@dataclass
+class Inquiry:
+    id: str
+    received_at: str
+    sender: str
+    subject: str
+    body: str
+
+
+@dataclass
+class Classification:
+    inquiry: Inquiry
+    category: str = "その他"
+    urgency: str = "中"
+    summary: str = ""
+    reply_draft: str = ""
+    source: str = "mock"  # mock / api / fallback
+    error: str = field(default="")
+
+
+# ---------------------------------------------------------------------------
+# LLMクライアント（ベンダー非依存の抽象化）
+# ---------------------------------------------------------------------------
+class LLMClient:
+    """chat completions 形式のAPIを叩く最小クライアント。
+
+    OpenAI互換のエンドポイントを想定していますが、URL・モデル名は
+    環境変数で差し替えられるため、特定ベンダーに固定されません。
+    """
+
+    def __init__(self, api_key: str, base_url: str, model: str, timeout: float = 30.0):
+        self.api_key = api_key
+        self.base_url = base_url.rstrip("/")
+        self.model = model
+        self.timeout = timeout
+
+    @classmethod
+    def from_env(cls) -> "LLMClient | None":
+        api_key = os.environ.get("LLM_API_KEY")
+        if not api_key:
+            return None
+        return cls(
+            api_key=api_key,
+            base_url=os.environ.get("LLM_BASE_URL", "https://api.openai.com/v1"),
+            model=os.environ.get("LLM_MODEL", "gpt-4o-mini"),
+        )
+
+    def complete(self, system: str, user: str) -> str:
+        """1回のAPI呼び出し。失敗時は例外を送出する（リトライは呼び出し側）。"""
+        payload = json.dumps(
+            {
+                "model": self.model,
+                "messages": [
+                    {"role": "system", "content": system},
+                    {"role": "user", "content": user},
+                ],
+                "temperature": 0,
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            f"{self.base_url}/chat/completions",
+            data=payload,
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {self.api_key}",
+            },
+            method="POST",
+        )
+        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+            data = json.loads(response.read().decode("utf-8"))
+        return data["choices"][0]["message"]["content"]
+
+
+class MockLLMClient:
+    """APIキーなしで動かすためのモック。キーワードで分類する簡易ルール。"""
+
+    RULES = [
+        ("請求・支払い", ["請求", "引き落とし", "返金", "支払い", "明細"]),
+        ("障害・不具合", ["ログインできません", "エラー", "止まって", "届いていません", "遅れ"]),
+        ("使い方の質問", ["教えてください", "手順", "マニュアル", "分かりません", "忘れました"]),
+        ("見積・契約", ["見積", "契約", "更新"]),
+        ("要望", ["要望", "機能があると", "検討してもらえ"]),
+    ]
+    URGENT_WORDS = ["至急", "すぐに", "困っています", "止まっています"]
+    LOW_WORDS = ["急ぎではありません", "お礼", "ありがとう"]
+
+    def complete(self, system: str, user: str) -> str:
+        category = "その他"
+        for name, keywords in self.RULES:
+            if any(word in user for word in keywords):
+                category = name
+                break
+        if any(word in user for word in self.URGENT_WORDS):
+            urgency = "高"
+        elif any(word in user for word in self.LOW_WORDS):
+            urgency = "低"
+        else:
+            urgency = "中"
+        subject = ""
+        match = re.search(r"件名: (.+)", user)
+        if match:
+            subject = match.group(1).strip()
+        return json.dumps(
+            {
+                "category": category,
+                "urgency": urgency,
+                "summary": f"「{subject}」に関する{category}の問い合わせ",
+                "reply_draft": (
+                    "お問い合わせありがとうございます。内容を確認のうえ、"
+                    "担当者より改めてご連絡いたします。今しばらくお待ちください。"
+                ),
+            },
+            ensure_ascii=False,
+        )
+
+
+# ---------------------------------------------------------------------------
+# 分類処理（リトライ・フォールバック付き）
+# ---------------------------------------------------------------------------
+def parse_classification(text: str) -> dict:
+    """LLMの応答からJSONを取り出す。コードフェンス付きでも読める。"""
+    cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    match = re.search(r"\{.*\}", cleaned, re.DOTALL)
+    if not match:
+        raise ValueError(f"JSONが見つかりません: {text[:100]}")
+    data = json.loads(match.group(0))
+    if data.get("category") not in CATEGORIES:
+        data["category"] = "その他"
+    if data.get("urgency") not in URGENCIES:
+        data["urgency"] = "中"
+    return data
+
+
+def classify(inquiry: Inquiry, client, max_retries: int = 3, sleep=time.sleep) -> Classification:
+    """1件を分類する。429/5xx/ネットワークエラーは指数バックオフで再試行し、
+    最終的に失敗した場合はフォールバック（要手動確認）として記録する。"""
+    user_prompt = f"件名: {inquiry.subject}\n差出人: {inquiry.sender}\n本文: {inquiry.body}"
+    is_mock = isinstance(client, MockLLMClient)
+    last_error: Exception | None = None
+
+    for attempt in range(max_retries):
+        try:
+            raw = client.complete(SYSTEM_PROMPT, user_prompt)
+            data = parse_classification(raw)
+            return Classification(
+                inquiry=inquiry,
+                category=data["category"],
+                urgency=data["urgency"],
+                summary=str(data.get("summary", "")),
+                reply_draft=str(data.get("reply_draft", "")),
+                source="mock" if is_mock else "api",
+            )
+        except urllib.error.HTTPError as exc:
+            last_error = exc
+            if exc.code not in (429,) and exc.code < 500:
+                break  # 4xxはリトライしても直らない
+        except (urllib.error.URLError, TimeoutError, ValueError, KeyError) as exc:
+            last_error = exc
+        if attempt < max_retries - 1:
+            sleep(2**attempt)  # 1秒 → 2秒
+
+    return Classification(
+        inquiry=inquiry,
+        category="その他",
+        urgency="中",
+        summary="（自動分類に失敗。要手動確認）",
+        reply_draft="",
+        source="fallback",
+        error=str(last_error),
+    )
+
+
+# ---------------------------------------------------------------------------
+# 入出力
+# ---------------------------------------------------------------------------
+def load_inquiries(path: Path) -> list[Inquiry]:
+    with path.open(encoding="utf-8-sig", newline="") as f:
+        return [Inquiry(**row) for row in csv.DictReader(f)]
+
+
+def write_csv(results: list[Classification], path: Path) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("w", encoding="utf-8-sig", newline="") as f:
+        writer = csv.writer(f)
+        writer.writerow(["id", "受信日時", "差出人", "件名", "カテゴリ", "緊急度", "要約", "返信案", "判定元"])
+        for r in results:
+            writer.writerow(
+                [r.inquiry.id, r.inquiry.received_at, r.inquiry.sender, r.inquiry.subject,
+                 r.category, r.urgency, r.summary, r.reply_draft, r.source]
+            )
+
+
+def write_excel(results: list[Classification], path: Path) -> None:
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+    from openpyxl.utils import get_column_letter
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    wb = Workbook()
+    ws = wb.active
+    ws.title = "問い合わせ一覧"
+    headers = ["id", "受信日時", "差出人", "件名", "カテゴリ", "緊急度", "要約", "返信案", "判定元"]
+    widths = [6, 18, 20, 28, 16, 10, 44, 60, 10]
+    for col, (header, width) in enumerate(zip(headers, widths), start=1):
+        cell = ws.cell(row=1, column=col, value=header)
+        cell.font = Font(bold=True, color="FFFFFF")
+        cell.fill = PatternFill("solid", fgColor="4472C4")
+        ws.column_dimensions[get_column_letter(col)].width = width
+    urgency_fill = {"高": "FCE4E4", "中": "FFF4D6", "低": "E6F4EA"}
+    for row, r in enumerate(results, start=2):
+        values = [r.inquiry.id, r.inquiry.received_at, r.inquiry.sender, r.inquiry.subject,
+                  r.category, r.urgency, r.summary, r.reply_draft, r.source]
+        for col, value in enumerate(values, start=1):
+            cell = ws.cell(row=row, column=col, value=value)
+            from openpyxl.styles import Alignment
+
+            cell.alignment = Alignment(wrap_text=True, vertical="top")
+        ws.cell(row=row, column=6).fill = PatternFill("solid", fgColor=urgency_fill[r.urgency])
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    wb.save(path)
+
+
+def main() -> None:
+    base = Path(__file__).parent
+    inquiries = load_inquiries(base / "sample_data" / "inquiries.csv")
+
+    client = LLMClient.from_env()
+    mode = "実API" if client else "モック"
+    if client is None:
+        client = MockLLMClient()
+
+    results = [classify(inquiry, client) for inquiry in inquiries]
+
+    csv_path = base / "output" / "classified_inquiries.csv"
+    xlsx_path = base / "output" / "classified_inquiries.xlsx"
+    write_csv(results, csv_path)
+    write_excel(results, xlsx_path)
+
+    print(f"モード: {mode} / 分類: {len(results)}件")
+    for r in results:
+        print(f"[{r.urgency}] {r.category:<10} {r.inquiry.subject}（{r.inquiry.sender}）")
+    print(f"出力先: {csv_path.relative_to(base)} / {xlsx_path.relative_to(base)}")
+
+
+if __name__ == "__main__":
+    main()
