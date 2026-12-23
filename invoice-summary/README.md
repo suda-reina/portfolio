@@ -20,6 +20,7 @@
 ## 使い方
 
 ```bash
+cd invoice-summary
 pip install -r requirements.txt
 python invoice_summary.py
 ```
@@ -36,7 +37,7 @@ python invoice_summary.py path/to/invoices.csv path/to/report.xlsx
 
 ```text
 集計対象: 9件 / エラー: 2件
-出力先: output/invoice_summary.xlsx
+出力先: /path/to/invoice-summary/output/invoice_summary.xlsx（絶対パスで表示されます）
 ```
 
 生成されるExcelには4つのシートが含まれます。

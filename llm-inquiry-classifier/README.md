@@ -21,7 +21,8 @@
 APIキー不要のモックモードで、そのまま実行できます（架空の問い合わせ10件が入っています）。
 
 ```bash
-pip install openpyxl   # Excel出力に必要
+cd llm-inquiry-classifier
+pip install -r requirements.txt
 python inquiry_classifier.py
 ```
 
@@ -39,6 +40,8 @@ python inquiry_classifier.py
 ### 実APIへの切り替え
 
 環境変数にAPIキーを設定すると、自動で実APIモードになります。コードの変更は不要です。
+
+> **注意**: 実APIモードではメール内容（差出人・件名・本文）が外部APIへ送信されます。個人情報の扱いは利用先の規約・社内ルールで要確認です。生成される返信案は下書きであり、人間レビュー前提で使用してください。
 
 ```bash
 LLM_API_KEY=xxxx python inquiry_classifier.py

@@ -23,6 +23,17 @@ from pathlib import Path
 CATEGORIES = ["請求・支払い", "障害・不具合", "使い方の質問", "見積・契約", "要望", "その他"]
 URGENCIES = ["高", "中", "低"]
 
+
+def sanitize_cell(value):
+    """Excel/CSVで数式として解釈されうる文字列を無害化する（数式インジェクション対策）。"""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+def sanitize_row(values: list) -> list:
+    return [sanitize_cell(v) for v in values]
+
 SYSTEM_PROMPT = (
     "あなたは問い合わせ対応の担当者です。次の問い合わせメールを読み、"
     "JSONだけを返してください（説明文は不要です）。\n"
@@ -103,7 +114,14 @@ class LLMClient:
         )
         with urllib.request.urlopen(request, timeout=self.timeout) as response:
             data = json.loads(response.read().decode("utf-8"))
-        return data["choices"][0]["message"]["content"]
+        # 応答構造が想定外でも全体を止めないよう、ValueErrorに変換する
+        try:
+            content = data["choices"][0]["message"]["content"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise ValueError(f"LLM応答の形式が想定外です: {data!r:.200}") from exc
+        if not isinstance(content, str):
+            raise ValueError(f"LLM応答のcontentが文字列ではありません: {content!r:.200}")
+        return content
 
 
 class MockLLMClient:
@@ -154,11 +172,17 @@ class MockLLMClient:
 # ---------------------------------------------------------------------------
 def parse_classification(text: str) -> dict:
     """LLMの応答からJSONを取り出す。コードフェンス付きでも読める。"""
+    if not isinstance(text, str):
+        raise ValueError(f"LLM応答が文字列ではありません: {text!r:.100}")
     cleaned = re.sub(r"^```(?:json)?\s*|\s*```$", "", text.strip())
+    if cleaned.startswith("["):
+        raise ValueError(f"LLM応答のJSONがオブジェクトではありません: {text[:100]}")
     match = re.search(r"\{.*\}", cleaned, re.DOTALL)
     if not match:
         raise ValueError(f"JSONが見つかりません: {text[:100]}")
     data = json.loads(match.group(0))
+    if not isinstance(data, dict):
+        raise ValueError(f"LLM応答のJSONがオブジェクトではありません: {data!r:.100}")
     if data.get("category") not in CATEGORIES:
         data["category"] = "その他"
     if data.get("urgency") not in URGENCIES:
@@ -189,7 +213,15 @@ def classify(inquiry: Inquiry, client, max_retries: int = 3, sleep=time.sleep) -
             last_error = exc
             if exc.code not in (429,) and exc.code < 500:
                 break  # 4xxはリトライしても直らない
-        except (urllib.error.URLError, TimeoutError, ValueError, KeyError) as exc:
+        except (
+            urllib.error.URLError,
+            TimeoutError,
+            ValueError,
+            KeyError,
+            IndexError,
+            TypeError,
+            AttributeError,
+        ) as exc:
             last_error = exc
         if attempt < max_retries - 1:
             sleep(2**attempt)  # 1秒 → 2秒
@@ -217,12 +249,14 @@ def write_csv(results: list[Classification], path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("w", encoding="utf-8-sig", newline="") as f:
         writer = csv.writer(f)
-        writer.writerow(["id", "受信日時", "差出人", "件名", "カテゴリ", "緊急度", "要約", "返信案", "判定元"])
+        writer.writerow(sanitize_row(
+            ["id", "受信日時", "差出人", "件名", "カテゴリ", "緊急度", "要約", "返信案", "判定元", "エラー"]
+        ))
         for r in results:
-            writer.writerow(
+            writer.writerow(sanitize_row(
                 [r.inquiry.id, r.inquiry.received_at, r.inquiry.sender, r.inquiry.subject,
-                 r.category, r.urgency, r.summary, r.reply_draft, r.source]
-            )
+                 r.category, r.urgency, r.summary, r.reply_draft, r.source, r.error]
+            ))
 
 
 def write_excel(results: list[Classification], path: Path) -> None:
@@ -234,19 +268,19 @@ def write_excel(results: list[Classification], path: Path) -> None:
     wb = Workbook()
     ws = wb.active
     ws.title = "問い合わせ一覧"
-    headers = ["id", "受信日時", "差出人", "件名", "カテゴリ", "緊急度", "要約", "返信案", "判定元"]
-    widths = [6, 18, 20, 28, 16, 10, 44, 60, 10]
+    headers = ["id", "受信日時", "差出人", "件名", "カテゴリ", "緊急度", "要約", "返信案", "判定元", "エラー"]
+    widths = [6, 18, 20, 28, 16, 10, 44, 60, 10, 40]
     for col, (header, width) in enumerate(zip(headers, widths), start=1):
-        cell = ws.cell(row=1, column=col, value=header)
+        cell = ws.cell(row=1, column=col, value=sanitize_cell(header))
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = PatternFill("solid", fgColor="4472C4")
         ws.column_dimensions[get_column_letter(col)].width = width
     urgency_fill = {"高": "FCE4E4", "中": "FFF4D6", "低": "E6F4EA"}
     for row, r in enumerate(results, start=2):
         values = [r.inquiry.id, r.inquiry.received_at, r.inquiry.sender, r.inquiry.subject,
-                  r.category, r.urgency, r.summary, r.reply_draft, r.source]
+                  r.category, r.urgency, r.summary, r.reply_draft, r.source, r.error]
         for col, value in enumerate(values, start=1):
-            cell = ws.cell(row=row, column=col, value=value)
+            cell = ws.cell(row=row, column=col, value=sanitize_cell(value))
             from openpyxl.styles import Alignment
 
             cell.alignment = Alignment(wrap_text=True, vertical="top")

@@ -1,17 +1,26 @@
+import csv
+import io
 import json
 import sys
+import tempfile
 import unittest
 import urllib.error
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from inquiry_classifier import (
+    Classification,
     Inquiry,
+    LLMClient,
     MockLLMClient,
     classify,
     load_inquiries,
     parse_classification,
+    sanitize_cell,
+    write_csv,
+    write_excel,
 )
 
 SAMPLE = Inquiry("1", "2026-12-20 09:12", "架空商事 山田", "請求書の金額について", "明細を送ってください。")
@@ -80,6 +89,81 @@ class TestClassify(unittest.TestCase):
         result = classify(SAMPLE, client, sleep=lambda _: None)
         self.assertEqual(result.source, "fallback")
         self.assertIn("要手動確認", result.summary)
+
+
+class TestMalformedResponses(unittest.TestCase):
+    def test_list_json_falls_back(self):
+        client = FakeClient(["[" + ok_json() + "]"] * 3)
+        result = classify(SAMPLE, client, sleep=lambda _: None)
+        self.assertEqual(result.source, "fallback")
+        self.assertTrue(result.error)
+
+    def test_non_string_response_falls_back(self):
+        client = FakeClient([None] * 3)
+        result = classify(SAMPLE, client, sleep=lambda _: None)
+        self.assertEqual(result.source, "fallback")
+        self.assertTrue(result.error)
+
+    def test_client_raising_index_error_falls_back(self):
+        client = FakeClient([IndexError("list index out of range")] * 3)
+        result = classify(SAMPLE, client, sleep=lambda _: None)
+        self.assertEqual(result.source, "fallback")
+
+    def _complete_with_payload(self, payload: dict):
+        client = LLMClient(api_key="test", base_url="https://example.invalid/v1", model="m")
+        fake_response = io.BytesIO(json.dumps(payload).encode("utf-8"))
+        fake_response.__enter__ = lambda s: s
+        fake_response.__exit__ = lambda s, *a: False
+        with patch(
+            "inquiry_classifier.urllib.request.urlopen", return_value=fake_response
+        ):
+            return client.complete("system", "user")
+
+    def test_empty_choices_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            self._complete_with_payload({"choices": []})
+
+    def test_none_content_raises_value_error(self):
+        with self.assertRaises(ValueError):
+            self._complete_with_payload(
+                {"choices": [{"message": {"content": None}}]}
+            )
+
+
+class TestOutput(unittest.TestCase):
+    def test_sanitize_cell(self):
+        for dangerous in ("=SUM(A1:A2)", "+1+1", "-1+1", "@SUM(A1)", "\t=x", "\r=x"):
+            self.assertEqual(sanitize_cell(dangerous), "'" + dangerous)
+        self.assertEqual(sanitize_cell("通常の件名"), "通常の件名")
+
+    def test_csv_has_error_column_and_sanitizes(self):
+        inquiry = Inquiry("1", "2026-12-20 09:12", "=悪意のある差出人", "=SUM(A1:A2)", "本文")
+        result = Classification(
+            inquiry=inquiry, source="fallback", error="応答形式が想定外です"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out.csv"
+            write_csv([result], path)
+            rows = list(csv.reader(path.open(encoding="utf-8-sig")))
+        self.assertEqual(rows[0][-1], "エラー")
+        self.assertEqual(rows[1][2], "'=悪意のある差出人")
+        self.assertEqual(rows[1][3], "'=SUM(A1:A2)")
+        self.assertEqual(rows[1][-1], "応答形式が想定外です")
+
+    def test_excel_has_error_column_and_sanitizes(self):
+        from openpyxl import load_workbook
+
+        inquiry = Inquiry("1", "2026-12-20 09:12", "差出人", "@SUM(A1)", "本文")
+        result = Classification(
+            inquiry=inquiry, source="fallback", error="応答形式が想定外です"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "out.xlsx"
+            write_excel([result], path)
+            ws = load_workbook(path).active
+        self.assertEqual(ws.cell(row=1, column=10).value, "エラー")
+        self.assertEqual(ws.cell(row=2, column=4).value, "'@SUM(A1)")
+        self.assertEqual(ws.cell(row=2, column=10).value, "応答形式が想定外です")
 
 
 class TestSampleData(unittest.TestCase):

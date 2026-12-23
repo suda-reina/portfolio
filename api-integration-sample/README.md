@@ -21,6 +21,7 @@
 APIキー不要のモックモードで、そのまま実行できます。
 
 ```bash
+cd api-integration-sample
 python api_client.py
 ```
 
@@ -30,7 +31,7 @@ python api_client.py
 取得: 5件 / 集計: 2か月分
 2026-11: 2件 / 20,500円
 2026-12: 3件 / 45,800円
-出力先: output/monthly_orders.csv
+出力先: /path/to/api-integration-sample/output/monthly_orders.csv（絶対パスで表示されます）
 ```
 
 実際のAPIに接続する場合は、ベースURLを引数で指定します（認証ヘッダーなどは接続先に合わせて追加します）。

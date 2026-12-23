@@ -7,7 +7,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from openpyxl import load_workbook
 
-from invoice_summary import build_report, parse_rows
+from invoice_summary import build_report, parse_rows, sanitize_cell
 
 SAMPLE_CSV = Path(__file__).resolve().parent.parent / "sample_data" / "invoices.csv"
 
@@ -35,6 +35,64 @@ class ParseRowsTest(unittest.TestCase):
         self.assertEqual(first["amount_excl_tax"], 180000)
         self.assertEqual(first["tax"], 18000)
         self.assertEqual(first["amount_incl_tax"], 198000)
+
+
+def parse_csv_text(text: str):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp) / "invoices.csv"
+        path.write_text(text, encoding="utf-8")
+        return parse_rows(path)
+
+
+HEADER = "invoice_no,issue_date,client,category,amount_excl_tax,tax_rate,status\n"
+
+
+class ValidationTest(unittest.TestCase):
+    def test_tax_rounds_half_up(self):
+        # 25円 × 10% = 2.5円 → 四捨五入で3円（銀行丸めなら2円）
+        rows, errors = parse_csv_text(
+            HEADER + "INV-1,2026-12-01,青空商事,開発,25,0.10,入金済\n"
+        )
+        self.assertEqual(errors, [])
+        self.assertEqual(rows[0]["tax"], 3)
+
+    def test_out_of_range_tax_rate_and_amount_are_errors(self):
+        _, errors = parse_csv_text(
+            HEADER
+            + "INV-1,2026-12-01,青空商事,開発,1000,10,入金済\n"
+            + "INV-2,2026-12-01,青空商事,開発,1000,nan,入金済\n"
+            + "INV-3,2026-12-01,青空商事,開発,1000,inf,入金済\n"
+            + "INV-4,2026-12-01,青空商事,開発,-500,0.10,入金済\n"
+        )
+        self.assertEqual(len(errors), 4)
+
+    def test_unknown_status_and_empty_client_are_errors(self):
+        rows, errors = parse_csv_text(
+            HEADER
+            + "INV-1,2026-12-01,青空商事,開発,1000,0.10,入金済み\n"
+            + "INV-2,2026-12-01,,開発,1000,0.10,未入金\n"
+        )
+        self.assertEqual(rows, [])
+        reasons = " ".join(e["reason"] for e in errors)
+        self.assertIn("入金状況", reasons)
+        self.assertIn("取引先名が空", reasons)
+
+    def test_sanitize_cell(self):
+        for dangerous in ("=SUM(A1:A2)", "+1+1", "-1+1", "@SUM(A1)", "\t=x", "\r=x"):
+            self.assertEqual(sanitize_cell(dangerous), "'" + dangerous)
+        self.assertEqual(sanitize_cell("青空商事"), "青空商事")
+        self.assertEqual(sanitize_cell(123), 123)
+
+    def test_formula_like_client_is_sanitized_in_report(self):
+        rows, errors = parse_csv_text(
+            HEADER + "INV-1,2026-12-01,=SUM(A1:A2),開発,1000,0.10,入金済\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / "report.xlsx"
+            build_report(rows, errors, output)
+            wb = load_workbook(output)
+        ws = wb["明細（整形済み）"]
+        self.assertEqual(ws.cell(row=2, column=3).value, "'=SUM(A1:A2)")
 
 
 class BuildReportTest(unittest.TestCase):

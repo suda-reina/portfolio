@@ -10,6 +10,7 @@ import csv
 import sys
 from collections import defaultdict
 from datetime import datetime
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from pathlib import Path
 
 from openpyxl import Workbook
@@ -21,6 +22,18 @@ HEADER_FILL = PatternFill("solid", fgColor="2F5597")
 HEADER_FONT = Font(color="FFFFFF", bold=True)
 TITLE_FONT = Font(size=14, bold=True, color="2F5597")
 MONEY_FORMAT = '#,##0"円"'
+ALLOWED_STATUSES = ("入金済", "未入金")
+
+
+def sanitize_cell(value):
+    """Excelで数式として解釈されうる文字列を無害化する（数式インジェクション対策）。"""
+    if isinstance(value, str) and value[:1] in ("=", "+", "-", "@", "\t", "\r"):
+        return "'" + value
+    return value
+
+
+def sanitize_row(values: list) -> list:
+    return [sanitize_cell(v) for v in values]
 
 
 def parse_rows(csv_path: Path) -> tuple[list[dict], list[dict]]:
@@ -48,15 +61,29 @@ def parse_rows(csv_path: Path) -> tuple[list[dict], list[dict]]:
                 issue_date = None
                 reasons.append("発行日が YYYY-MM-DD 形式ではありません")
 
+            client = (raw.get("client") or "").strip()
+            if not client:
+                reasons.append("取引先名が空です")
+
+            status = (raw.get("status") or "").strip()
+            if status not in ALLOWED_STATUSES:
+                reasons.append(
+                    f"入金状況は {'／'.join(ALLOWED_STATUSES)} のいずれかで入力してください"
+                )
+
             try:
                 amount_excl_tax = int((raw.get("amount_excl_tax") or "").strip())
+                if amount_excl_tax < 0:
+                    reasons.append("税抜金額は0以上で入力してください")
             except ValueError:
                 amount_excl_tax = None
                 reasons.append("税抜金額が数値ではありません")
 
             try:
-                tax_rate = float((raw.get("tax_rate") or "").strip())
-            except ValueError:
+                tax_rate = Decimal((raw.get("tax_rate") or "").strip())
+                if not tax_rate.is_finite() or not (Decimal(0) <= tax_rate <= Decimal(1)):
+                    reasons.append("税率は0〜1の範囲で入力してください（例: 0.10）")
+            except InvalidOperation:
                 tax_rate = None
                 reasons.append("税率が数値ではありません")
 
@@ -70,18 +97,23 @@ def parse_rows(csv_path: Path) -> tuple[list[dict], list[dict]]:
                 )
                 continue
 
-            tax = round(amount_excl_tax * tax_rate)
+            # 金額計算はDecimalで行い、端数は四捨五入（ROUND_HALF_UP）する
+            tax = int(
+                (Decimal(amount_excl_tax) * tax_rate).quantize(
+                    Decimal("1"), rounding=ROUND_HALF_UP
+                )
+            )
             rows.append(
                 {
                     "invoice_no": invoice_no,
                     "issue_date": issue_date,
                     "month": issue_date.strftime("%Y-%m"),
-                    "client": (raw.get("client") or "").strip(),
+                    "client": client,
                     "category": (raw.get("category") or "").strip(),
                     "amount_excl_tax": amount_excl_tax,
                     "tax": tax,
                     "amount_incl_tax": amount_excl_tax + tax,
-                    "status": (raw.get("status") or "").strip(),
+                    "status": status,
                 }
             )
 
@@ -113,7 +145,7 @@ def build_report(rows: list[dict], errors: list[dict], output_path: Path) -> Non
     ws["A2"] = "CSVを取り込むだけで、月別・入金状況別の集計を自動生成します（架空データ）"
     headers = ["対象月", "件数", "税抜金額", "消費税", "税込金額", "入金済（税込）", "未入金（税込）"]
     ws.append([])
-    ws.append(headers)
+    ws.append(sanitize_row(headers))
     header_row = ws.max_row
     style_header(ws, header_row, len(headers))
 
@@ -134,11 +166,11 @@ def build_report(rows: list[dict], errors: list[dict], output_path: Path) -> Non
     first_data_row = ws.max_row + 1
     for month in sorted(monthly):
         m = monthly[month]
-        ws.append([month, m["count"], m["excl"], m["tax"], m["incl"], m["paid"], m["unpaid"]])
+        ws.append(sanitize_row([month, m["count"], m["excl"], m["tax"], m["incl"], m["paid"], m["unpaid"]]))
     last_data_row = ws.max_row
 
     ws.append(
-        [
+        sanitize_row([
             "合計",
             sum(m["count"] for m in monthly.values()),
             sum(m["excl"] for m in monthly.values()),
@@ -146,7 +178,7 @@ def build_report(rows: list[dict], errors: list[dict], output_path: Path) -> Non
             sum(m["incl"] for m in monthly.values()),
             sum(m["paid"] for m in monthly.values()),
             sum(m["unpaid"] for m in monthly.values()),
-        ]
+        ])
     )
     for cell in ws[ws.max_row]:
         cell.font = Font(bold=True)
@@ -172,7 +204,7 @@ def build_report(rows: list[dict], errors: list[dict], output_path: Path) -> Non
     # --- 取引先別集計 ---
     ws2 = wb.create_sheet("取引先別集計")
     headers2 = ["取引先", "件数", "税込金額", "入金済（税込）", "未入金（税込）"]
-    ws2.append(headers2)
+    ws2.append(sanitize_row(headers2))
     style_header(ws2, 1, len(headers2))
     by_client: dict[str, dict] = defaultdict(
         lambda: {"count": 0, "incl": 0, "paid": 0, "unpaid": 0}
@@ -187,7 +219,7 @@ def build_report(rows: list[dict], errors: list[dict], output_path: Path) -> Non
             c["unpaid"] += r["amount_incl_tax"]
     for client in sorted(by_client, key=lambda name: -by_client[name]["incl"]):
         c = by_client[client]
-        ws2.append([client, c["count"], c["incl"], c["paid"], c["unpaid"]])
+        ws2.append(sanitize_row([client, c["count"], c["incl"], c["paid"], c["unpaid"]]))
     for row in ws2.iter_rows(min_row=2, max_row=ws2.max_row, min_col=3, max_col=5):
         for cell in row:
             cell.number_format = MONEY_FORMAT
@@ -198,11 +230,11 @@ def build_report(rows: list[dict], errors: list[dict], output_path: Path) -> Non
     # --- 明細 ---
     ws3 = wb.create_sheet("明細（整形済み）")
     headers3 = ["請求書番号", "発行日", "取引先", "区分", "税抜金額", "消費税", "税込金額", "入金状況"]
-    ws3.append(headers3)
+    ws3.append(sanitize_row(headers3))
     style_header(ws3, 1, len(headers3))
     for r in rows:
         ws3.append(
-            [
+            sanitize_row([
                 r["invoice_no"],
                 r["issue_date"],
                 r["client"],
@@ -211,7 +243,7 @@ def build_report(rows: list[dict], errors: list[dict], output_path: Path) -> Non
                 r["tax"],
                 r["amount_incl_tax"],
                 r["status"],
-            ]
+            ])
         )
     for row in ws3.iter_rows(min_row=2, max_row=ws3.max_row, min_col=5, max_col=7):
         for cell in row:
@@ -225,13 +257,13 @@ def build_report(rows: list[dict], errors: list[dict], output_path: Path) -> Non
     # --- エラー一覧 ---
     ws4 = wb.create_sheet("エラー一覧")
     headers4 = ["CSVの行番号", "請求書番号", "理由"]
-    ws4.append(headers4)
+    ws4.append(sanitize_row(headers4))
     style_header(ws4, 1, len(headers4))
     if errors:
         for e in errors:
-            ws4.append([e["line"], e["invoice_no"], e["reason"]])
+            ws4.append(sanitize_row([e["line"], e["invoice_no"], e["reason"]]))
     else:
-        ws4.append(["-", "-", "エラーはありません"])
+        ws4.append(sanitize_row(["-", "-", "エラーはありません"]))
     set_widths(ws4, [16, 18, 56])
     ws4.freeze_panes = "A2"
 
