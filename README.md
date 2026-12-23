@@ -22,9 +22,15 @@
 
 ▶ [遊んでみる](https://muse.ai/s/ainipian-saredu-tietuku-xqy75xbxe7mxv98/FGAXV93wtoDrGn3gdyGsNONN8LzVYC4hW96CpIeBaZQ)
 
+### 5. [gas-daily-report](gas-daily-report/)
+
+Googleスプレッドシートの売上データを集計し、毎朝メールで日報を送る
+Google Apps Scriptサンプルです。重複送信防止、エラー通知、不正行の
+明記を含み、集計ロジックはNode.jsでテストしています。
+
 ## Tech
 
-- Python 3.10+（本リポジトリのサンプルはPython）
-- Excel・CSV集計の自動化、API連携、LLM連携
+- Python 3.10+ / JavaScript（Google Apps Script、Node.jsテスト）
+- Excel・CSV集計の自動化、API連携、LLM連携、GAS定期実行・通知
 - AIツールを活用した開発（生成コードの検証・修正・テストを含む）
 - 実務経験: Java / JavaScript

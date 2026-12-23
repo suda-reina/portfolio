@@ -29,3 +29,14 @@ jobs:
       - name: Test llm-inquiry-classifier
         working-directory: llm-inquiry-classifier
         run: python -m unittest discover -s tests -v
+
+  test-gas:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - name: Test gas-daily-report
+        working-directory: gas-daily-report
+        run: node --test tests/logic.test.js
